@@ -105,6 +105,10 @@ echo "videos : ${VIDEOS[*]}"
 echo "dest   : ${DLC_DEST:-<default: alongside video in dlc_out_finetuned>}"
 nvidia-smi --query-gpu=name,memory.total --format=csv,noheader
 
-"$PY" dlc_analyze_finetuned.py --config "$CONFIG" --videos "${VIDEOS[@]}" "${DEST_ARGS[@]}"
+# ${arr[@]+"${arr[@]}"} -- expanding an empty array under `set -u` is an
+# "unbound variable" error before bash 4.4, which would abort the common case
+# where DLC_DEST is not set.
+"$PY" dlc_analyze_finetuned.py --config "$CONFIG" --videos "${VIDEOS[@]}" \
+    ${DEST_ARGS[@]+"${DEST_ARGS[@]}"}
 
 echo "analysis completed successfully"
