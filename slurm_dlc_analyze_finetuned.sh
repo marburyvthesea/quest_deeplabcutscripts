@@ -88,10 +88,23 @@ if [ -n "$ARRAY_TASK_ID" ]; then
   VIDEOS=("${VIDEOS[$ARRAY_TASK_ID]}")
 fi
 
+# The DLC scorer name encodes Task+date+shuffle+snapshot epochs but NOT the
+# project iteration, so a later iteration whose best snapshot lands on the same
+# epoch writes over the earlier model's h5/pickle in the default folder. Keep
+# each iteration's output separate:
+#   sbatch --export=ALL,DLC_DEST=/scratch/jma819/T_maze_recordings/behaviorVIdeos/dlc_out_iter1 \
+#          --array=0-8 slurm_dlc_analyze_finetuned.sh <config> <videos...>
+DEST_ARGS=()
+if [ -n "${DLC_DEST:-}" ]; then
+  mkdir -p "$DLC_DEST"
+  DEST_ARGS=(--dest "$DLC_DEST")
+fi
+
 echo "config : $CONFIG"
 echo "videos : ${VIDEOS[*]}"
+echo "dest   : ${DLC_DEST:-<default: alongside video in dlc_out_finetuned>}"
 nvidia-smi --query-gpu=name,memory.total --format=csv,noheader
 
-"$PY" dlc_analyze_finetuned.py --config "$CONFIG" --videos "${VIDEOS[@]}"
+"$PY" dlc_analyze_finetuned.py --config "$CONFIG" --videos "${VIDEOS[@]}" "${DEST_ARGS[@]}"
 
 echo "analysis completed successfully"
