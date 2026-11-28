@@ -54,8 +54,39 @@ def background(cap, n_frames, stride, verbose=True):
     return np.median(np.stack(samp), 0).astype(np.float32)
 
 
+def invert_polarity(a):
+    """Flip grey polarity so a BRIGHT animal becomes a dark one.
+
+    Every gate downstream assumes the 2026 rig: a blown-out floor and an animal
+    much darker than it. `surface_mask` keeps `bg >= sat_thr` and `candidates`
+    keeps `grey < dark_thr`, so on a session where the animal is the brighter
+    object neither gate can ever fire -- blob_calibrate.py reports this as "the
+    animal is BRIGHTER than its surround here" and refuses to recommend
+    thresholds, because no threshold exists.
+
+    Subtracting from 255 is all that is needed, provided it is applied to the
+    background and the frame ALIKE: `depth` is `bg - grey` over the blob, which
+    is invariant under inverting both, so the contrast gate keeps its meaning
+    and its units. Inverting only one would silently negate it.
+
+    The cached *_bg.npy is written in the video's OWN polarity and inverted on
+    load, so one cache serves both modes and a cache cannot carry a hidden
+    polarity that disagrees with the flag it is reused under.
+    """
+    return 255.0 - np.asarray(a, np.float32)
+
+
 def surface_mask(bg, geom, sat_thr=245, erode=0, close=5):
-    """Runnable surface = near-saturated background inside the maze rectangle."""
+    """Runnable surface = near-saturated background inside the maze rectangle.
+
+    `sat_thr` is an ABSOLUTE brightness gate, which assumes the 2026 rig's
+    blown-out floor. On 388 the delay-box floor sits at 61 against a corridor
+    at 82 and islands at 28-35, so the default 245 excludes the box entirely --
+    not because the animal is invisible there (it is 38 grey levels darker than
+    its own floor) but because the floor is not bright in absolute terms. For
+    such a session pass a threshold between the islands and the dimmest floor,
+    and use `depth_thr` in `candidates` so the darkness gate is relative too.
+    """
     H, W = bg.shape
     m = (bg >= sat_thr).astype(np.uint8)
     b = geom["maze_outer"]
@@ -91,9 +122,32 @@ def search_region(shape, geom):
 
 # ---------------------------------------------------------------- candidates
 
-def candidates(grey, bg, mask, dark_thr, amin, amax, min_depth=40, open_k=3, close_k=7):
-    """Dark connected components on the surface, with shape/darkness features."""
-    d = ((grey < dark_thr).astype(np.uint8)) * mask
+def candidates(grey, bg, mask, dark_thr, amin, amax, min_depth=40, open_k=3,
+               close_k=7, depth_thr=None, min_extent=None, max_elong=None):
+    """Dark connected components on the surface, with shape/darkness features.
+
+    Two ways to find the dark pixels:
+
+    * `dark_thr` (default) -- ABSOLUTE: keep `grey < dark_thr`. Correct when
+      every runnable surface has the same brightness.
+    * `depth_thr` -- RELATIVE: keep pixels at least that many grey levels
+      darker than their OWN background. Scale-free, so one value covers a
+      bright corridor and a dim delay box together.
+
+    The relative form is what `min_depth` already applies per component, but
+    that test runs after the absolute gate has formed the component -- an
+    animal on a floor dimmer than `dark_thr` never forms one, so the component
+    whose depth would have passed is never offered. Setting `depth_thr` moves
+    the same test to the pixel level, where it can still create components.
+
+    Measured on 388 frames 216-221 (animal in the box) against 1035-1041 (box
+    empty): depth_thr=25 gives 932-1406 px with the animal and 0 px without,
+    in every frame of both, and tracks the stem descent with the same value.
+    """
+    if depth_thr is not None:
+        d = ((bg.astype(np.int16) - grey.astype(np.int16)) >= depth_thr).astype(np.uint8) * mask
+    else:
+        d = ((grey < dark_thr).astype(np.uint8)) * mask
     if open_k:
         d = cv2.morphologyEx(d, cv2.MORPH_OPEN, np.ones((open_k, open_k), np.uint8))
     if close_k:
@@ -121,6 +175,16 @@ def candidates(grey, bg, mask, dark_thr, amin, amax, min_depth=40, open_k=3, clo
             elong = 1.0
         # dark and compact wins; long thin things (cables) are penalised
         score = depth * extent / (1.0 + max(0.0, elong - 3.0))
+        # Hard gates, off by default. The score above only DOWN-WEIGHTS a thin
+        # object; when the animal is absent from the mask the best cable
+        # fragment still wins, because it is the best of what is there. On 388
+        # that put 11% of frames on apparatus. A gate removes such a candidate
+        # from the running rather than ranking it, so the frame becomes an
+        # honest miss instead of a confident wrong answer.
+        if min_extent is not None and extent < min_extent:
+            continue
+        if max_elong is not None and elong > max_elong:
+            continue
         out.append(dict(x=float(cen[i][0]), y=float(cen[i][1]), area=a, depth=depth,
                         extent=extent, elong=elong, score=score, label=i))
     return out, d, lab
@@ -158,7 +222,10 @@ def open_video(path):
 def cmd_mask(a):
     g = json.load(open(a.geom))
     cap, N = open_video(a.video)
-    bg = background(cap, N, a.bg_stride)
+    bg_raw = background(cap, N, a.bg_stride)
+    bg = invert_polarity(bg_raw) if a.invert else bg_raw
+    if a.invert:
+        print("polarity INVERTED: tracking a bright animal on a dark surround")
     m = surface_mask(bg, g, a.sat_thr, a.erode)
     eligible = search_region(bg.shape, g)
     eligible_values = bg[eligible > 0]
@@ -186,7 +253,8 @@ def cmd_mask(a):
     for b in g.get("exclude_islands", []) + [g["maze_outer"]]:
         cv2.rectangle(vis, (b["x"], b["y"]), (b["x"]+b["w"], b["y"]+b["h"]), (0, 0, 255), 1)
     cv2.imwrite(a.out, vis)
-    np.save(a.out.replace(".png", "_bg.npy"), bg)
+    # saved in the video's own polarity -- see invert_polarity
+    np.save(a.out.replace(".png", "_bg.npy"), bg_raw)
     print(f"wrote {a.out} and {a.out.replace('.png', '_bg.npy')}")
 
 
@@ -194,7 +262,10 @@ def cmd_track(a):
     g = json.load(open(a.geom))
     cap, N = open_video(a.video)
     n = N if a.n is None else min(a.n, N - a.start)
-    bg = (np.load(a.bg) if a.bg else background(cap, N, a.bg_stride))
+    bg_raw = (np.load(a.bg) if a.bg else background(cap, N, a.bg_stride))
+    bg = invert_polarity(bg_raw) if a.invert else bg_raw
+    if a.invert:
+        print("polarity INVERTED: tracking a bright animal on a dark surround", flush=True)
     m = surface_mask(bg, g, a.sat_thr, a.erode)
     print(f"tracking frames {a.start}-{a.start+n} of {N}; surface {int(m.sum())} px", flush=True)
 
@@ -203,14 +274,25 @@ def cmd_track(a):
         writer = cv2.VideoWriter(a.overlay, cv2.VideoWriter_fourcc(*"mp4v"),
                                  a.fps, (bg.shape[1], bg.shape[0]))
     cap.set(cv2.CAP_PROP_POS_FRAMES, a.start)
+    # With --dump-candidates every frame's full candidate list is kept, so a
+    # global pass (viterbi_track.py) can choose a path through them instead of
+    # extending one greedily. pick()'s own output is still written, so the two
+    # are directly comparable on the same candidates.
+    dump = [] if a.dump_candidates else None
     rows, prev, gap, trail = [], None, 0, []
     for k in range(n):
         ok, im = cap.read()
         if not ok:
             break
         grey = cv2.cvtColor(im, cv2.COLOR_BGR2GRAY).astype(np.float32)
+        if a.invert:
+            grey = invert_polarity(grey)
         cands, dmask, lab = candidates(grey, bg, m, a.dark_thr, a.area[0], a.area[1],
-                                       a.min_depth)
+                                       a.min_depth, depth_thr=a.depth_thr,
+                                       min_extent=a.min_extent, max_elong=a.max_elong)
+        if dump is not None:
+            dump.append([{k: cd[k] for k in ("x", "y", "score", "area", "depth")}
+                         for cd in cands])
         c = pick(cands, prev, a.max_step, gap, a.jump_penalty)
         if c is None:
             rows.append((a.start + k, np.nan, np.nan, 0, np.nan, np.nan, np.nan, np.nan,
@@ -240,6 +322,14 @@ def cmd_track(a):
     if writer is not None:
         writer.release()
         print(f"wrote {a.overlay}")
+
+    if dump is not None:
+        arr = np.empty(len(dump), dtype=object)
+        for i, v in enumerate(dump):
+            arr[i] = v
+        np.savez_compressed(a.dump_candidates,
+                            frame=np.arange(a.start, a.start + len(dump)), cand=arr)
+        print(f"candidates for {len(dump)} frames -> {a.dump_candidates}", flush=True)
 
     T = pd.DataFrame(rows, columns=["frame", "x", "y", "area", "depth", "extent",
                                     "elong", "score", "n_cand", "status"])
@@ -483,6 +573,9 @@ def main():
         q.add_argument("--erode", type=int, default=0,
                        help="shrink the surface mask by this many px")
         q.add_argument("--bg-stride", type=int, default=900)
+        q.add_argument("--invert", action="store_true",
+                       help="the animal is BRIGHTER than the surface (2025 rig); "
+                            "flips grey polarity so the dark-blob gates apply")
 
     m = sub.add_parser("mask", help="build and inspect the surface mask")
     common(m); m.add_argument("--out", default="mask.png"); m.set_defaults(func=cmd_mask)
@@ -496,6 +589,22 @@ def main():
     t.add_argument("--area", type=int, nargs=2, default=[200, 3000])
     t.add_argument("--min-depth", type=float, default=40,
                    help="reject blobs less than this many grey levels darker than background")
+    t.add_argument("--dump-candidates", default=None,
+                   help="write every frame's candidate list to this .npz, for "
+                        "a global path search (viterbi_track.py)")
+    t.add_argument("--min-extent", type=float, default=None,
+                   help="reject a candidate filling less than this fraction of "
+                        "its bounding box; a cable fragment is sparse, an "
+                        "animal is compact")
+    t.add_argument("--max-elong", type=float, default=None,
+                   help="reject a candidate more elongated than this")
+    t.add_argument("--depth-thr", type=float, default=None,
+                   help="find dark pixels RELATIVE to their own background "
+                        "(this many grey levels below it) instead of by the "
+                        "absolute --dark-thr. Use on a session whose runnable "
+                        "surface is not uniformly bright -- e.g. 388, whose "
+                        "delay-box floor is 61 against a corridor at 82. "
+                        "Pair with a --sat-thr low enough to admit that floor.")
     t.add_argument("--max-step", type=float, default=12.0, help="px per frame gate")
     t.add_argument("--jump-penalty", type=float, default=0.5)
     t.add_argument("--max-gap", type=int, default=15, help="frames of gap to interpolate")
